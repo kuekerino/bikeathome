@@ -180,3 +180,85 @@ class MinHeap {
     return top
   }
 }
+
+export interface Match {
+  legs: Leg[]
+  /** Stretches of the ride the roads could not follow, in metres along the ride: off the region, or on roads it does not have. */
+  gaps: { from: number; to: number }[]
+}
+
+/**
+ * Follows a ride along a region's roads: which junctions it passed, in order,
+ * and the roads between them. A junction counts as passed when the ride comes
+ * within `radius` of it; between two such junctions the roads are the
+ * shortest way. Where that way is much longer or much shorter than the ride
+ * itself went, the ride was on roads the region does not have, and that
+ * stretch is a gap.
+ */
+export function matchRide(region: Region, ride: readonly LatLon[], radius = 35): Match {
+  // junctions on a grid, for finding the near ones quickly
+  const cell = 200
+  const k = 111195
+  const kx = k * Math.cos(((region.nodes[0]?.lat ?? 0) * Math.PI) / 180)
+  const key = (p: LatLon) => `${Math.floor((p.lon * kx) / cell)},${Math.floor((p.lat * k) / cell)}`
+  const grid = new Map<string, number[]>()
+  region.nodes.forEach((n, i) => (grid.get(key(n)) ?? grid.set(key(n), []).get(key(n))!).push(i))
+  const near = (p: LatLon): number => {
+    const cx = Math.floor((p.lon * kx) / cell)
+    const cy = Math.floor((p.lat * k) / cell)
+    let best = -1
+    let bestD = radius
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (const i of grid.get(`${cx + dx},${cy + dy}`) ?? []) {
+          const d = metres(region.nodes[i]!, p)
+          if (d < bestD) [best, bestD] = [i, d]
+        }
+      }
+    }
+    return best
+  }
+
+  // Junctions passed, each with where the ride last was at it: a leg starts when the ride leaves a junction.
+  // Leaving one and coming back to it without passing another is a loop on roads the region does not have.
+  const LOOP_M = 500
+  const passed: { node: number; at: number; arrived: number }[] = []
+  const gaps: { from: number; to: number }[] = []
+  let along = 0
+  ride.forEach((p, i) => {
+    if (i > 0) along += metres(ride[i - 1]!, p)
+    const node = near(p)
+    if (node < 0) return
+    const last = passed[passed.length - 1]
+    if (last?.node === node) {
+      if (along - last.at > LOOP_M) gaps.push({ from: last.at, to: along })
+      last.at = along
+    } else passed.push({ node, at: along, arrived: along })
+  })
+
+  const legs: Leg[] = []
+  for (let i = 1; i < passed.length; i++) {
+    const from = passed[i - 1]!
+    const to = passed[i]!
+    const rode = to.at - from.at
+    const path = shortestPath(region, from.node, to.node)
+    const length = path ? path.reduce((s, l) => s + region.roads[l.road]!.length, 0) : Number.POSITIVE_INFINITY
+    // The roads may run a little longer than the GPS line through a bend; much longer means another way,
+    // and much shorter means the ride went somewhere else in between: a loop outside the region, say.
+    if (!path || length > rode * 1.3 + 150 || length < rode * 0.7 - 150) {
+      gaps.push({ from: from.at, to: to.at })
+      continue
+    }
+    legs.push(...path)
+  }
+  // A ride that starts or ends well away from any junction of the region left it there.
+  const first = passed[0]
+  const last = passed[passed.length - 1]
+  const OUTSIDE_M = 500
+  if (!first) gaps.push({ from: 0, to: along })
+  else {
+    if (first.arrived > OUTSIDE_M) gaps.unshift({ from: 0, to: first.arrived })
+    if (along - last!.at > OUTSIDE_M) gaps.push({ from: last!.at, to: along })
+  }
+  return { legs, gaps }
+}

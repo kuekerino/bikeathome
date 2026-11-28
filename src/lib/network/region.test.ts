@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { readGpx } from '../course/gpx'
 import { buildGraph, DEFAULT_BUILD, type OsmWay } from './graph'
-import { findStop, planRoute, shortestPath, toGpx } from './plan'
+import { findStop, matchRide, planRoute, shortestPath, toGpx } from './plan'
 import { decodeTrack, encodeTrack, fromFile, heightGraph, toFile, type Region } from './region'
 
 const LAT0 = 39.82
@@ -123,5 +123,54 @@ describe('region file', () => {
     expect(back.places[0]!.name).toBe('Sóller')
     expect(() => fromFile({ format: 'something else' })).toThrow(/not a region/)
     expect(() => fromFile({ ...toFile(region), version: 2 })).toThrow(/version 2/)
+  })
+})
+
+describe('matchRide', () => {
+  it('follows a ride round the triangle along its roads', () => {
+    const region = triangle()
+    // Sóller to Fornalutx on the one-way street, back over the pass: points every 50 m, a few metres off the road
+    const ride = [
+      ...Array.from({ length: 41 }, (_, k) => point(k * 50, 4)),
+      ...Array.from({ length: 29 }, (_, k) => point(2000 - k * 35, k * 35 - 3)),
+      ...Array.from({ length: 29 }, (_, k) => point(1000 - k * 35, 1000 - k * 35 + 3)),
+    ]
+    const { legs, gaps } = matchRide(region, ride)
+    expect(gaps).toEqual([])
+    const length = legs.reduce((s, l) => s + region.roads[l.road]!.length, 0)
+    expect(length).toBeCloseTo(2000 + 2828, -2)
+  })
+
+  it('marks where the ride went a way the roads do not', () => {
+    const region = triangle()
+    // out along the one-way street and straight back down it: the roads only allow the way round by the pass
+    const ride = [...Array.from({ length: 41 }, (_, k) => point(k * 50, 0)), ...Array.from({ length: 41 }, (_, k) => point(2000 - k * 50, -5))]
+    const { gaps } = matchRide(region, ride)
+    expect(gaps).toHaveLength(1)
+    expect(gaps[0]!.from).toBeCloseTo(2000, -2)
+  })
+
+  it('does not take a short cut for a long way round outside the region', () => {
+    const region = triangle()
+    // out of Sóller to the west, 4 km round outside the region, and back into Sóller, then on along the one-way street
+    const loop = Array.from({ length: 81 }, (_, k) => {
+      const a = (k / 80) * 2 * Math.PI
+      return point(-640 + 640 * Math.cos(a), 640 * Math.sin(a))
+    })
+    const ride = [...loop, ...Array.from({ length: 41 }, (_, k) => point(k * 50, 0))]
+    const { legs, gaps } = matchRide(region, ride)
+    // the loop leaves Sóller and comes back to it: a gap of its own, and the one-way street after it is followed
+    expect(legs).toHaveLength(1)
+    expect(gaps).toHaveLength(1)
+    expect(gaps[0]!.to - gaps[0]!.from).toBeGreaterThan(3500)
+  })
+
+  it('marks a ride that starts or ends outside the region', () => {
+    const region = triangle()
+    // 3 km in from the west, then along the one-way street
+    const ride = [...Array.from({ length: 61 }, (_, k) => point(-3000 + k * 50, 0)), ...Array.from({ length: 41 }, (_, k) => point(k * 50, 0))]
+    const { legs, gaps } = matchRide(region, ride)
+    expect(gaps).toEqual([{ from: 0, to: expect.closeTo(3000, -2) }])
+    expect(legs).toHaveLength(1)
   })
 })
