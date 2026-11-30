@@ -181,10 +181,31 @@ class MinHeap {
   }
 }
 
+/** A stretch of a followed ride: along the region's roads, or the ride's own points where it left them. */
+export type Piece =
+  | { kind: 'roads'; legs: Leg[] }
+  | {
+      kind: 'ride'
+      /** The ride's points `from` to `to`. Where an end is at a junction, that point stands for the junction and gives way to it. */
+      from: number
+      to: number
+      /** The junctions it leaves and rejoins the roads at; null at the ride's own start or end. */
+      start: number | null
+      end: number | null
+    }
+
 export interface Match {
+  /** The ride from start to end, in order. */
+  pieces: Piece[]
+  /** All the road legs, in order: the pieces along the roads, end to end. */
   legs: Leg[]
   /** Stretches of the ride the roads could not follow, in metres along the ride: off the region, or on roads it does not have. */
   gaps: { from: number; to: number }[]
+}
+
+export interface MatchOptions {
+  /** How close the ride must come to a junction to have passed it, metres. */
+  radius?: number
 }
 
 /**
@@ -192,10 +213,17 @@ export interface Match {
  * and the roads between them. A junction counts as passed when the ride comes
  * within `radius` of it; between two such junctions the roads are the
  * shortest way. Where that way is much longer or much shorter than the ride
- * itself went, the ride was on roads the region does not have, and that
- * stretch is a gap.
+ * itself went, or strays more than `DEVIATE_M` from the ride's line (round a
+ * town where the ride went through it), the ride was on roads the region does
+ * not have: that stretch is a gap, and its piece is the ride's own points.
+ *
+ * On a dual carriageway the ride also comes near the junctions of the other
+ * one-way side, which the roads only reach by a detour. Those are skipped: a
+ * junction a little further on that the roads do reach the way the ride went
+ * takes their place.
  */
-export function matchRide(region: Region, ride: readonly LatLon[], radius = 35): Match {
+export function matchRide(region: Region, ride: readonly LatLon[], options: MatchOptions = {}): Match {
+  const radius = options.radius ?? 35
   // junctions on a grid, for finding the near ones quickly
   const cell = 200
   const k = 111195
@@ -219,46 +247,148 @@ export function matchRide(region: Region, ride: readonly LatLon[], radius = 35):
     return best
   }
 
-  // Junctions passed, each with where the ride last was at it: a leg starts when the ride leaves a junction.
-  // Leaving one and coming back to it without passing another is a loop on roads the region does not have.
+  // Junctions passed, each with where the ride reached it and where it last was there (metres along, and point index).
+  // Leaving one and coming back to it without passing another is a loop on roads the region does not have: a new visit.
   const LOOP_M = 500
-  const passed: { node: number; at: number; arrived: number }[] = []
-  const gaps: { from: number; to: number }[] = []
-  let along = 0
+  interface Visit {
+    node: number
+    arrived: number
+    reached: number
+    at: number
+    left: number
+  }
+  const passed: Visit[] = []
+  const along: number[] = []
+  let total = 0
   ride.forEach((p, i) => {
-    if (i > 0) along += metres(ride[i - 1]!, p)
+    if (i > 0) total += metres(ride[i - 1]!, p)
+    along.push(total)
     const node = near(p)
     if (node < 0) return
     const last = passed[passed.length - 1]
-    if (last?.node === node) {
-      if (along - last.at > LOOP_M) gaps.push({ from: last.at, to: along })
-      last.at = along
-    } else passed.push({ node, at: along, arrived: along })
+    if (last?.node === node && total - last.at <= LOOP_M) {
+      last.at = total
+      last.left = i
+    } else passed.push({ node, arrived: total, reached: i, at: total, left: i })
   })
 
-  const legs: Leg[] = []
-  for (let i = 1; i < passed.length; i++) {
-    const from = passed[i - 1]!
-    const to = passed[i]!
-    const rode = to.at - from.at
-    const path = shortestPath(region, from.node, to.node)
-    const length = path ? path.reduce((s, l) => s + region.roads[l.road]!.length, 0) : Number.POSITIVE_INFINITY
-    // The roads may run a little longer than the GPS line through a bend; much longer means another way,
-    // and much shorter means the ride went somewhere else in between: a loop outside the region, say.
-    if (!path || length > rode * 1.3 + 150 || length < rode * 0.7 - 150) {
-      gaps.push({ from: from.at, to: to.at })
-      continue
-    }
-    legs.push(...path)
-  }
-  // A ride that starts or ends well away from any junction of the region left it there.
-  const first = passed[0]
-  const last = passed[passed.length - 1]
+  const pieces: Piece[] = []
+  const gaps: { from: number; to: number }[] = []
   const OUTSIDE_M = 500
-  if (!first) gaps.push({ from: 0, to: along })
-  else {
-    if (first.arrived > OUTSIDE_M) gaps.unshift({ from: 0, to: first.arrived })
-    if (along - last!.at > OUTSIDE_M) gaps.push({ from: last!.at, to: along })
+  if (passed.length === 0) {
+    if (ride.length > 0) pieces.push({ kind: 'ride', from: 0, to: ride.length - 1, start: null, end: null })
+    return { pieces, legs: [], gaps: ride.length > 0 ? [{ from: 0, to: total }] : [] }
   }
-  return { legs, gaps }
+
+  const first = passed[0]!
+  if (first.reached > 0) pieces.push({ kind: 'ride', from: 0, to: first.reached, start: null, end: first.node })
+  if (first.arrived > OUTSIDE_M) gaps.push({ from: 0, to: first.arrived })
+
+  // The roads may run a little longer than the GPS line through a bend; much longer means another way,
+  // and much shorter means the ride went somewhere else in between: a loop outside the region, say.
+  const fits = (length: number, rode: number) => length <= rode * 1.3 + 150 && length >= rode * 0.7 - 150
+  // And they must stay by the ride's line: every point of the roads near some stretch of the ride between the two.
+  const DEVIATE_M = 50
+  const staysNear = (legs: readonly Leg[], from: number, to: number) => {
+    const xs: number[] = []
+    const ys: number[] = []
+    for (let i = Math.max(0, from - 1); i <= Math.min(ride.length - 1, to + 1); i++) {
+      xs.push(ride[i]!.lon * kx)
+      ys.push(ride[i]!.lat * k)
+    }
+    for (const leg of legs) {
+      for (const p of region.roads[leg.road]!.track) {
+        const px = p.lon * kx
+        const py = p.lat * k
+        let near = false
+        for (let s = 0; s < xs.length && !near; s++) {
+          const t = s + 1 < xs.length ? s + 1 : s
+          const dx = xs[t]! - xs[s]!
+          const dy = ys[t]! - ys[s]!
+          const f = dx === 0 && dy === 0 ? 0 : Math.max(0, Math.min(1, ((px - xs[s]!) * dx + (py - ys[s]!) * dy) / (dx * dx + dy * dy)))
+          near = Math.hypot(px - xs[s]! - f * dx, py - ys[s]! - f * dy) <= DEVIATE_M
+        }
+        if (!near) return false
+      }
+    }
+    return true
+  }
+  const LOOK_AHEAD = 8
+  const SKIP_M = 1500
+  let i = 0
+  while (i < passed.length - 1) {
+    const from = passed[i]!
+    let found = -1
+    let legs: Leg[] | null = null
+    for (let j = i + 1; j < passed.length && j <= i + LOOK_AHEAD; j++) {
+      const to = passed[j]!
+      if (j > i + 1 && to.arrived - passed[i + 1]!.arrived > SKIP_M) break
+      const path = shortestPath(region, from.node, to.node)
+      const length = path ? path.reduce((s, l) => s + region.roads[l.road]!.length, 0) : 0
+      if (path && fits(length, to.arrived - from.at) && staysNear(path, from.left, to.reached)) {
+        found = j
+        legs = path
+        break
+      }
+    }
+    if (found >= 0) {
+      const lastPiece = pieces[pieces.length - 1]
+      if (lastPiece?.kind === 'roads') lastPiece.legs.push(...legs!)
+      else pieces.push({ kind: 'roads', legs: legs! })
+      i = found
+    } else {
+      const to = passed[i + 1]!
+      gaps.push({ from: from.at, to: to.arrived })
+      pieces.push({ kind: 'ride', from: from.left, to: to.reached, start: from.node, end: to.node })
+      i++
+    }
+  }
+
+  const last = passed[i]!
+  if (last.left < ride.length - 1) pieces.push({ kind: 'ride', from: last.left, to: ride.length - 1, start: last.node, end: null })
+  if (total - last.at > OUTSIDE_M) gaps.push({ from: last.at, to: total })
+  return { pieces, legs: pieces.flatMap((p) => (p.kind === 'roads' ? p.legs : [])), gaps }
+}
+
+/** The points of a ride piece: from its junction, along the ride, to its junction. */
+export function pieceLine(region: Region, ride: readonly LatLon[], piece: Piece & { kind: 'ride' }): LatLon[] {
+  const node = (n: number | null) => (n === null ? [] : [{ lat: region.nodes[n]!.lat, lon: region.nodes[n]!.lon }])
+  const inner = ride.slice(piece.start === null ? piece.from : piece.from + 1, piece.end === null ? piece.to + 1 : piece.to)
+  return [...node(piece.start), ...inner, ...node(piece.end)]
+}
+
+/**
+ * A followed ride as one track: the roads with the region's heights, and the
+ * ride's own points with heights from `heights`, tilted so that they meet the
+ * junctions at the junctions' heights.
+ */
+export function followTrack(
+  region: Region,
+  ride: readonly LatLon[],
+  pieces: readonly Piece[],
+  heights: (line: readonly LatLon[]) => number[],
+): TrackPoint[] {
+  const points: TrackPoint[] = []
+  for (const piece of pieces) {
+    let next: TrackPoint[]
+    if (piece.kind === 'roads') next = trackOf(region, piece.legs)
+    else {
+      const line = pieceLine(region, ride, piece)
+      const h = heights(line)
+      const distance = [0]
+      for (let k = 1; k < line.length; k++) distance.push(distance[k - 1]! + metres(line[k - 1]!, line[k]!))
+      const length = distance[distance.length - 1]! || 1
+      const startShift = piece.start === null ? 0 : region.nodes[piece.start]!.ele - h[0]!
+      const endShift = piece.end === null ? 0 : region.nodes[piece.end]!.ele - h[h.length - 1]!
+      next = line.map((p, k) => ({
+        lat: p.lat,
+        lon: p.lon,
+        ele: h[k]! + startShift + ((endShift - startShift) * distance[k]!) / length,
+      }))
+    }
+    const tail = points[points.length - 1]
+    if (tail && next[0] && metres(tail, next[0]) < 1) next = next.slice(1)
+    points.push(...next)
+  }
+  return points
 }

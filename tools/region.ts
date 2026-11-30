@@ -1,7 +1,7 @@
 /**
  * Builds a region: a rideable road network with LiDAR heights on every road.
  *
- *   npm run region -- islas-baleares-latest.osm.pbf --bbox 39.68,2.58,39.98,3.23 --name "Tramuntana" --out public/regions/tramuntana.json
+ *   npm run region -- islas-baleares-latest.osm.pbf --bbox 39.54,2.58,39.98,3.40 --name "Northern Mallorca" --out public/regions/mallorca-north.json
  *
  * The input is an OpenStreetMap extract (.osm.pbf, from Geofabrik for
  * example) or an Overpass answer in JSON with way geometry. Heights come from
@@ -58,6 +58,12 @@ async function main(): Promise<void> {
   console.log(`${values.name}: ${ways.length} road ways and ${places.length} places in the box (${secs(started)})`)
 
   const { graph, report } = buildGraph(ways, DEFAULT_BUILD)
+  // A pass no road crosses is a hiker's, not a rider's: the Tramuntana has hundreds of them.
+  const roadside = roadsideFilter(graph.edges.flatMap((e) => e.points), PASS_ON_ROAD_M)
+  const allPlaces = places.length
+  const kept = places.filter((p) => p.kind !== 'pass' || roadside(p))
+  places.length = 0
+  places.push(...kept)
   const km = (k: number) => (k / 1000).toFixed(0)
   const total = graph.edges.reduce((s, e) => s + lineLength(e.points), 0)
   const junctions = countJunctions(graph.edges, graph.nodes.length)
@@ -71,6 +77,7 @@ async function main(): Promise<void> {
   console.log('  by class  ' + [...byClass].sort((a, b) => (ROAD_RANK[b[0]] ?? 0) - (ROAD_RANK[a[0]] ?? 0)).map(([c, m]) => `${c} ${km(m)} km`).join(', '))
   const structures = graph.edges.reduce((s, e) => s + e.structures.length, 0)
   console.log(`  mapped    ${structures} bridges and tunnels`)
+  console.log(`  places    ${places.length} kept, ${allPlaces - places.length} passes away from any road left out`)
 
   // ---- heights
   const frame = localFrame(centre)
@@ -119,6 +126,24 @@ function countJunctions(edges: readonly { a: number; b: number }[], nodes: numbe
 const inBox = (p: LatLon, b: Box) => p.lat >= b.south && p.lat <= b.north && p.lon >= b.west && p.lon <= b.east
 
 const PLACE_KINDS = new Set(['town', 'village', 'hamlet', 'suburb'])
+/** A pass counts as a road's when the road runs this close to it. */
+const PASS_ON_ROAD_M = 100
+
+/** Whether a point lies within `radius` of any of the given points, on a grid so it stays quick. */
+function roadsideFilter(points: readonly LatLon[], radius: number): (p: LatLon) => boolean {
+  const k = 111195
+  const kx = k * Math.cos(((points[0]?.lat ?? 0) * Math.PI) / 180)
+  const cell = radius
+  const key = (x: number, y: number) => `${x},${y}`
+  const grid = new Set<string>()
+  for (const p of points) grid.add(key(Math.floor((p.lon * kx) / cell), Math.floor((p.lat * k) / cell)))
+  return (p) => {
+    const x = Math.floor((p.lon * kx) / cell)
+    const y = Math.floor((p.lat * k) / cell)
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) if (grid.has(key(x + dx, y + dy))) return true
+    return false
+  }
+}
 
 function placeOf(tags: Record<string, string>, at: LatLon): Place | null {
   const name = tags.name

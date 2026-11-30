@@ -292,6 +292,54 @@ Worth knowing:
 - **The England server sometimes stalls.** Requests hang and then go through on a
   retry, so the tool retries, and a run there can take some minutes.
 
+## Regions and the route planner
+
+A region is a road network with LiDAR heights on every road: the roads from
+OpenStreetMap, the heights from the same terrain models as the course tool. It is the
+groundwork for choosing left or right at a junction while riding, which is not built
+yet. For now it plans routes:
+
+```sh
+npm run region -- islas-baleares-latest.osm.pbf --bbox 39.54,2.58,39.98,3.40 --name "Northern Mallorca" --out public/regions/mallorca-north.json
+npm run plan -- --region public/regions/mallorca-north.json "Port de Sóller" "Sa Calobra" --loop --name "Sa Calobra"
+npm run plan -- --region public/regions/mallorca-north.json --follow my-ride.gpx
+```
+
+**`region`** reads an OpenStreetMap extract (`.osm.pbf`, from Geofabrik for example)
+and keeps the roads a road bike would ride: trunk roads down to unclassified lanes, and
+cycleways. Motorways and anything marked no for bicycles stay out. It splits the roads
+where they meet, makes each roundabout one junction, joins junctions a few metres apart,
+drops short dead ends and bits that connect to nothing, and then looks up the heights
+every 10 m the way the course tool does. Mapped bridges and tunnels are laid straight,
+since the ground model shows the gorge or the hill instead, and every road meets the
+others at a junction at one height. Towns, villages and the passes a road crosses
+become places to plan with.
+
+**`plan`** finds the shortest way along the roads from place to place (names ignore
+accents and case: `soller` finds Sóller), never against a one-way street, and writes a
+GPX with the region's heights and the 3D course for it. **`--follow`** rebuilds a ride
+you recorded instead: the same junctions in the same order, along the region's roads
+as long as they stay within 50 m of where you rode. Where you left them, on a footpath
+or through an old town's lanes, your own recorded line stands in, with heights from the
+terrain model, and the tool lists where. A dual carriageway is handled: the junctions of
+the other side, which the GPS line also passes close to, are skipped.
+
+On a 144 km ride over the north of Mallorca, the rebuilt route stayed within 46 m of the
+recorded line, used the recorded line itself for 7 km of town centres and a coastal
+path, and put the climbing at 1592 m where the rider's device said 1586 m.
+
+Worth knowing:
+
+- **The region file is public, the routes are not.** A region in `public/regions` is
+  roads and heights only, and is served with the app. What `plan` writes is ignored by
+  git like any other route.
+- **Heights are as good as the course tool's.** On the region's passes they agree with
+  the heights OpenStreetMap gives to within a few metres; where OpenStreetMap differs by
+  more, the terrain model and a rider's barometer agreed with each other.
+- **Roads © OpenStreetMap contributors**, under the
+  [Open Database Licence](https://opendatacommons.org/licenses/odbl/1-0/). A region
+  file and every GPX the planner writes carry that credit with the terrain model's.
+
 ## Riding in 3D
 
 Once a route is chosen, **Show 3D view** puts the ride in a landscape:
@@ -393,6 +441,8 @@ obligation on either side.
 | `npm test` | unit tests |
 | `npm run check` | typecheck Svelte and TypeScript |
 | `npm run course -- <route.gpx>` | LiDAR heights for a route, see above |
+| `npm run region -- <extract.osm.pbf> --bbox ...` | a road network with heights, see above |
+| `npm run plan -- --region <region.json> ...` | a route along a region's roads, see above |
 
 No runtime dependencies in the app itself; the 3D view brings Three.js, bundled at build
 time rather than fetched from a CDN. GPX parsing uses the browser's `DOMParser`, TCX is built with
